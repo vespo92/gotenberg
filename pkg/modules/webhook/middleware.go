@@ -9,25 +9,88 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/gotenberg/gotenberg/v7/pkg/modules/api"
 	"github.com/hashicorp/go-retryablehttp"
 	"github.com/labstack/echo/v4"
+
+	"github.com/gotenberg/gotenberg/v8/pkg/gotenberg"
+	"github.com/gotenberg/gotenberg/v8/pkg/modules/api"
 )
 
-func webhookMiddleware(w Webhook) api.Middleware {
+type sendOutputFileParams struct {
+	ctx              *api.Context
+	outputPath       string
+	extraHttpHeaders map[string]string
+	traceHeader      string
+	trace            string
+	client           *client
+	handleError      func(error)
+}
+
+func webhookMiddleware(w *Webhook) api.Middleware {
 	return api.Middleware{
 		Stack: api.MultipartStack,
 		Handler: func() echo.MiddlewareFunc {
 			return func(next echo.HandlerFunc) echo.HandlerFunc {
-				return func(c echo.Context) error {
-					webhookURL := c.Request().Header.Get("Gotenberg-Webhook-Url")
+				sendOutputFile := func(params sendOutputFileParams) {
+					outputFile, err := os.Open(params.outputPath)
+					if err != nil {
+						params.ctx.Log().Error(fmt.Sprintf("open output file: %s", err))
+						params.handleError(err)
+						return
+					}
+					defer func() {
+						err := outputFile.Close()
+						if err != nil {
+							params.ctx.Log().Error(fmt.Sprintf("close output file: %s", err))
+						}
+					}()
 
-					if webhookURL == "" {
+					fileHeader := make([]byte, 512)
+					_, err = outputFile.Read(fileHeader)
+					if err != nil {
+						params.ctx.Log().Error(fmt.Sprintf("read header of output file: %s", err))
+						params.handleError(err)
+						return
+					}
+
+					fileStat, err := outputFile.Stat()
+					if err != nil {
+						params.ctx.Log().Error(fmt.Sprintf("get stat from output file: %s", err))
+						params.handleError(err)
+						return
+					}
+
+					_, err = outputFile.Seek(0, 0)
+					if err != nil {
+						params.ctx.Log().Error(fmt.Sprintf("reset output file reader: %s", err))
+						params.handleError(err)
+						return
+					}
+
+					headers := map[string]string{
+						echo.HeaderContentType:   http.DetectContentType(fileHeader),
+						echo.HeaderContentLength: strconv.FormatInt(fileStat.Size(), 10),
+						params.traceHeader:       params.trace,
+					}
+					_, ok := params.extraHttpHeaders[echo.HeaderContentDisposition]
+					if !ok {
+						headers[echo.HeaderContentDisposition] = fmt.Sprintf("attachment; filename=%q", params.ctx.OutputFilename(params.outputPath))
+					}
+
+					err = params.client.send(bufio.NewReader(outputFile), headers, false)
+					if err != nil {
+						params.ctx.Log().Error(fmt.Sprintf("send output file to webhook: %s", err))
+						params.handleError(err)
+					}
+				}
+
+				return func(c echo.Context) error {
+					webhookUrl := c.Request().Header.Get("Gotenberg-Webhook-Url")
+					if webhookUrl == "" {
 						// No webhook URL, call the next middleware in the chain.
 						return next(c)
 					}
@@ -36,47 +99,27 @@ func webhookMiddleware(w Webhook) api.Middleware {
 					cancel := c.Get("cancel").(context.CancelFunc)
 
 					// Do we have a webhook error URL in case of... error?
-					webhookErrorURL := c.Request().Header.Get("Gotenberg-Webhook-Error-Url")
-
-					if webhookErrorURL == "" {
+					webhookErrorUrl := c.Request().Header.Get("Gotenberg-Webhook-Error-Url")
+					if webhookErrorUrl == "" {
 						return api.WrapError(
 							errors.New("empty webhook error URL"),
-							api.NewSentinelHTTPError(http.StatusBadRequest, "Invalid 'Gotenberg-Webhook-Error-Url' header: empty value or header not provided"),
+							api.NewSentinelHttpError(http.StatusBadRequest, "Invalid 'Gotenberg-Webhook-Error-Url' header: empty value or header not provided"),
 						)
+					}
+
+					deadline, ok := ctx.Deadline()
+					if !ok {
+						return errors.New("context has no deadline")
 					}
 
 					// Let's check if the webhook URLs are acceptable according to our
 					// allowed/denied lists.
-					filter := func(URL, header string, allowList, denyList *regexp.Regexp) error {
-						if !allowList.MatchString(URL) {
-							return api.WrapError(
-								fmt.Errorf("'%s' does not match the expression from the allowed list", URL),
-								api.NewSentinelHTTPError(
-									http.StatusForbidden,
-									fmt.Sprintf("Invalid '%s' header value: '%s' does not match the authorized URLs", header, URL),
-								),
-							)
-						}
-
-						if denyList.String() != "" && denyList.MatchString(URL) {
-							return api.WrapError(
-								fmt.Errorf("'%s' matches the expression from the denied list", URL),
-								api.NewSentinelHTTPError(
-									http.StatusForbidden,
-									fmt.Sprintf("Invalid '%s' header value: '%s' does not match the authorized URLs", header, URL),
-								),
-							)
-						}
-
-						return nil
-					}
-
-					err := filter(webhookURL, "Gotenberg-Webhook-Url", w.allowList, w.denyList)
+					err := gotenberg.FilterDeadline(w.allowList, w.denyList, webhookUrl, deadline)
 					if err != nil {
 						return fmt.Errorf("filter webhook URL: %w", err)
 					}
 
-					err = filter(webhookErrorURL, "Gotenberg-Webhook-Error-Url", w.errorAllowList, w.errorDenyList)
+					err = gotenberg.FilterDeadline(w.errorAllowList, w.errorDenyList, webhookErrorUrl, deadline)
 					if err != nil {
 						return fmt.Errorf("filter webhook error URL: %w", err)
 					}
@@ -102,7 +145,7 @@ func webhookMiddleware(w Webhook) api.Middleware {
 
 						return "", api.WrapError(
 							fmt.Errorf("webhook method '%s' is not '%s', '%s' or '%s'", method, http.MethodPost, http.MethodPatch, http.MethodPut),
-							api.NewSentinelHTTPError(
+							api.NewSentinelHttpError(
 								http.StatusBadRequest,
 								fmt.Sprintf("Invalid '%s' header value: expected '%s', '%s' or '%s', but got '%s'", header, http.MethodPost, http.MethodPatch, http.MethodPut, method),
 							),
@@ -120,39 +163,43 @@ func webhookMiddleware(w Webhook) api.Middleware {
 					}
 
 					// What about extra HTTP headers?
-					var extraHTTPHeaders map[string]string
+					var extraHttpHeaders map[string]string
 
-					extraHTTPHeadersJSON := c.Request().Header.Get("Gotenberg-Webhook-Extra-Http-Headers")
-					if extraHTTPHeadersJSON != "" {
-						err = json.Unmarshal([]byte(extraHTTPHeadersJSON), &extraHTTPHeaders)
+					extraHttpHeadersJson := c.Request().Header.Get("Gotenberg-Webhook-Extra-Http-Headers")
+					if extraHttpHeadersJson != "" {
+						err = json.Unmarshal([]byte(extraHttpHeadersJson), &extraHttpHeaders)
 						if err != nil {
 							return api.WrapError(
 								fmt.Errorf("unmarshal webhook extra HTTP headers: %w", err),
-								api.NewSentinelHTTPError(http.StatusBadRequest, fmt.Sprintf("Invalid 'Gotenberg-Webhook-Extra-Http-Headers' header value: %s", err.Error())),
+								api.NewSentinelHttpError(http.StatusBadRequest, fmt.Sprintf("Invalid 'Gotenberg-Webhook-Extra-Http-Headers' header value: %s", err.Error())),
 							)
 						}
 					}
 
+					// Retrieve values from echo.Context before it gets recycled.
+					// See https://github.com/gotenberg/gotenberg/issues/1000.
+					startTime := c.Get("startTime").(time.Time)
+					traceHeader := c.Get("traceHeader").(string)
+					trace := c.Get("trace").(string)
+
 					client := &client{
-						url:              webhookURL,
+						url:              webhookUrl,
 						method:           webhookMethod,
-						errorURL:         webhookErrorURL,
+						errorUrl:         webhookErrorUrl,
 						errorMethod:      webhookErrorMethod,
-						extraHTTPHeaders: extraHTTPHeaders,
-						startTime:        c.Get("startTime").(time.Time),
+						extraHttpHeaders: extraHttpHeaders,
+						startTime:        startTime,
 
 						client: &retryablehttp.Client{
 							HTTPClient: &http.Client{
-								Timeout: c.Get("writeTimeout").(time.Duration),
+								Timeout: w.clientTimeout,
 							},
 							RetryMax:     w.maxRetry,
 							RetryWaitMin: w.retryMinWait,
 							RetryWaitMax: w.retryMaxWait,
-							Logger: leveledLogger{
-								logger: ctx.Log(),
-							},
-							CheckRetry: retryablehttp.DefaultRetryPolicy,
-							Backoff:    retryablehttp.DefaultBackoff,
+							Logger:       gotenberg.NewLeveledLogger(ctx.Log()),
+							CheckRetry:   retryablehttp.DefaultRetryPolicy,
+							Backoff:      retryablehttp.DefaultBackoff,
 						},
 						logger: ctx.Log(),
 					}
@@ -160,7 +207,7 @@ func webhookMiddleware(w Webhook) api.Middleware {
 					// This method parses an "asynchronous" error and sends a
 					// request to the webhook error URL with a JSON body
 					// containing the status and the error message.
-					handleAsyncError := func(err error) {
+					handleError := func(err error) {
 						status, message := api.ParseError(err)
 
 						body := struct {
@@ -174,13 +221,12 @@ func webhookMiddleware(w Webhook) api.Middleware {
 						b, err := json.Marshal(body)
 						if err != nil {
 							ctx.Log().Error(fmt.Sprintf("marshal JSON: %s", err.Error()))
-
 							return
 						}
 
 						headers := map[string]string{
-							echo.HeaderContentType:        echo.MIMEApplicationJSONCharsetUTF8,
-							c.Get("traceHeader").(string): c.Get("trace").(string),
+							echo.HeaderContentType: echo.MIMEApplicationJSON,
+							traceHeader:            trace,
 						}
 
 						err = client.send(bytes.NewReader(b), headers, true)
@@ -189,85 +235,88 @@ func webhookMiddleware(w Webhook) api.Middleware {
 						}
 					}
 
-					// As a webhook URL has been given, we handle the request in a
-					// goroutine and return immediately.
-					go func() {
-						defer cancel()
-
-						// Call the next middleware in the chain.
+					if w.enableSyncMode {
 						err := next(c)
-
 						if err != nil {
-							// The process failed for whatever reason. Let's send the
-							// details to the webhook.
+							if errors.Is(err, api.ErrNoOutputFile) {
+								errNoOutputFile := fmt.Errorf("%w - the webhook middleware cannot handle the result of this route", err)
+								handleError(api.WrapError(
+									errNoOutputFile,
+									api.NewSentinelHttpError(
+										http.StatusBadRequest,
+										"The webhook middleware can only work with multipart/form-data routes that results in output files",
+									),
+								))
+								return nil
+							}
 							ctx.Log().Error(err.Error())
-							handleAsyncError(err)
-
-							return
+							handleError(err)
+							return nil
 						}
 
-						// No error, let's get build the output file.
 						outputPath, err := ctx.BuildOutputFile()
 						if err != nil {
 							ctx.Log().Error(fmt.Sprintf("build output file: %s", err))
-							handleAsyncError(err)
-
-							return
+							handleError(err)
+							return nil
 						}
+						// No error, let's send the output file to the webhook URL.
+						sendOutputFile(sendOutputFileParams{
+							ctx:              ctx,
+							outputPath:       outputPath,
+							extraHttpHeaders: extraHttpHeaders,
+							traceHeader:      traceHeader,
+							trace:            trace,
+							client:           client,
+							handleError:      handleError,
+						})
+						return c.NoContent(http.StatusNoContent)
+					}
+					// As a webhook URL has been given, we handle the request in a
+					// goroutine and return immediately.
+					w.asyncCount.Add(1)
+					go func() {
+						defer cancel()
+						defer w.asyncCount.Add(-1)
 
-						outputFile, err := os.Open(outputPath)
+						// Call the next middleware in the chain.
+						err := next(c)
 						if err != nil {
-							ctx.Log().Error(fmt.Sprintf("open output file: %s", err))
-							handleAsyncError(err)
-
-							return
-						}
-
-						defer func() {
-							err := outputFile.Close()
-							if err != nil {
-								ctx.Log().Error(fmt.Sprintf("close output file: %s", err))
+							if errors.Is(err, api.ErrNoOutputFile) {
+								errNoOutputFile := fmt.Errorf("%w - the webhook middleware cannot handle the result of this route", err)
+								handleError(api.WrapError(
+									errNoOutputFile,
+									api.NewSentinelHttpError(
+										http.StatusBadRequest,
+										"The webhook middleware can only work with multipart/form-data routes that results in output files",
+									),
+								))
+								return
 							}
-						}()
-
-						fileHeader := make([]byte, 512)
-						_, err = outputFile.Read(fileHeader)
-						if err != nil {
-							ctx.Log().Error(fmt.Sprintf("read header of output file: %s", err))
-							handleAsyncError(err)
-
+							// The process failed for whatever reason. Let's send the
+							// details to the webhook.
+							ctx.Log().Error(err.Error())
+							handleError(err)
 							return
 						}
 
-						fileStat, err := outputFile.Stat()
+						// No error, let's get to build the output file.
+						outputPath, err := ctx.BuildOutputFile()
 						if err != nil {
-							ctx.Log().Error(fmt.Sprintf("get stat from output file: %s", err))
-							handleAsyncError(err)
-
+							ctx.Log().Error(fmt.Sprintf("build output file: %s", err))
+							handleError(err)
 							return
 						}
 
-						_, err = outputFile.Seek(0, 0)
-						if err != nil {
-							ctx.Log().Error(fmt.Sprintf("reset output file reader: %s", err))
-							handleAsyncError(err)
-
-							return
-						}
-
-						headers := map[string]string{
-							echo.HeaderContentDisposition: fmt.Sprintf("attachement; filename=%q", ctx.OutputFilename(outputPath)),
-							echo.HeaderContentType:        http.DetectContentType(fileHeader),
-							echo.HeaderContentLength:      strconv.FormatInt(fileStat.Size(), 10),
-							c.Get("traceHeader").(string): c.Get("trace").(string),
-						}
-
-						// Send the output file to the webhook.
-						err = client.send(bufio.NewReader(outputFile), headers, false)
-						if err != nil {
-							ctx.Log().Error(fmt.Sprintf("send output file to webhook: %s", err))
-							handleAsyncError(err)
-						}
+						sendOutputFile(sendOutputFileParams{
+							ctx:              ctx,
+							outputPath:       outputPath,
+							extraHttpHeaders: extraHttpHeaders,
+							traceHeader:      traceHeader,
+							trace:            trace,
+							client:           client,
+							handleError:      handleError,
+						})
 					}()
 
 					return api.ErrAsyncProcess

@@ -1,30 +1,65 @@
+version: "2"
+run:
+  issues-exit-code: 1
+  tests: false
 linters:
-  disable-all: true
+  default: none
   enable:
+    - asasalint
+    - asciicheck
+    - bidichk
     - bodyclose
-    - deadcode
+    - copyloopvar
+    - decorder
+    - dogsled
+    - dupl
+    - dupword
+    - durationcheck
     - errcheck
-    - gofmt
-    - goimports
+    - errname
+    - exhaustive
     - gosec
-    - gosimple
     - govet
+    - importas
     - ineffassign
     - misspell
     - prealloc
+    - promlinter
     - staticcheck
-    - structcheck
-    - typecheck
+    - testableexamples
+    - tparallel
     - unconvert
     - unused
-    - varcheck
-
-run:
-  deadline: 5m
-  issues-exit-code: 1
-  tests: false
-
-output:
-  format: 'colored-line-number'
-  print-issued-lines: true
-  print-linter-name: true
+    - usetesting
+    - wastedassign
+    - whitespace
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
+formatters:
+  enable:
+    - gci
+    - gofmt
+    - gofumpt
+    - goimports
+  settings:
+    gci:
+      sections:
+        - standard
+        - default
+        - prefix(github.com/gotenberg/gotenberg/v8)
+      custom-order: true
+  exclusions:
+    generated: lax
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
